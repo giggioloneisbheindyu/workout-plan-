@@ -21,9 +21,9 @@ function ensureProgMeta(prog, fileName) {
   if (fileName) {
     const raw = String(fileName).trim();
     let fn = raw;
-    if (!/\.docx$/i.test(fn)) fn = fn + '.docx';
+    if (!/\.(docx|xlsx?|pdf)$/i.test(fn)) fn = fn + '.docx';
     prog.fileName = fn;
-    prog.name = fn.replace(/\.docx$/i, '');
+    prog.name = fn.replace(/\.(docx|xlsx?|pdf)$/i, '');
   }
   if (!prog.name) {
     const first = prog.weeks && prog.weeks[0] && prog.weeks[0].label;
@@ -63,7 +63,7 @@ function displayProgFileName(progLike) {
   if (!progLike) return 'Scheda.docx';
   if (progLike.fileName) return progLike.fileName;
   if (progLike.name) {
-    return /\.docx$/i.test(progLike.name) ? progLike.name : (progLike.name + '.docx');
+    return /\.(docx|xlsx?|pdf)$/i.test(progLike.name) ? progLike.name : (progLike.name + '.docx');
   }
   return 'Scheda.docx';
 }
@@ -1047,7 +1047,7 @@ function accSlot(week, day, i) {
 /* ----- riconoscimento scheda ----- */
 function normFileName(fn) {
   let s = String(fn || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  s = s.replace(/\.docx?$/i, '').replace(/_+/g, ' ');
+  s = s.replace(/\.(docx?|xlsx?|pdf)$/i, '').replace(/_+/g, ' ');
   s = s.replace(/\(\s*\d+\s*\)/g, ' ');
   s = s.replace(/\b(copia|copy|final|finale|nuovo|nuova|new|aggiornat[oa]|agg|rev|revisione)\b/g, ' ');
   s = s.replace(/\b(v|ver|versione)\s*\.?\s*\d+(\.\d+)*\b/g, ' ');
@@ -2940,6 +2940,114 @@ function fmt(text, lift) {
     return m
   });
 }
+function parseWeekLabel(label) {
+  const match = String(label).match(/\b(?:SETTIMANA|SETT|WEEK|WK|W)\.?\s*(\d+)(?:\.(\d+))?\b/i);
+  if (!match) return null;
+  return match[2] ? { n: +match[2], major: +match[1] } : { n: +match[1], major: 0 };
+}
+function sortProgramWeeks(weeks) {
+  // Ordine per numero dopo il punto ("SETT 1.2" -> 2). Se lo stesso numero compare piu volte
+  // (es. due blocchi 1.1-1.4 e 2.1-2.4 in tabelle diverse) si ordina prima per il numero prima del punto.
+  const _ns = weeks.map(w => w.n);
+  const _collide = new Set(_ns).size !== _ns.length;
+  const _major = w => parseWeekLabel(w.label).major;
+  weeks.sort(_collide ? ((a, b) => _major(a) - _major(b) || a.n - b.n) : ((a, b) => a.n - b.n));
+  if (!weeks.length) throw new Error('Nessuna tabella con settimane trovata');
+  return { weeks, id: null, name: null };
+}
+function parseProgramRows(tables) {
+  const weeks = [];
+  for (const rows of tables) {
+    let cols = null, day = null;
+    for (const row of rows) {
+      const cells = row.map(value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim());
+      const hd = cells.filter(text => parseWeekLabel(text));
+      if (hd.length >= 2) {
+        cols = hd.map(text => {
+          const label = text.replace(/\s+/g, ' ').trim();
+          const week = { label, n: parseWeekLabel(label).n, days: {} };
+          weeks.push(week);
+          return week;
+        });
+        continue;
+      }
+      if (!cols || !cells.length) continue;
+      const g = cells[0].match(/^(?:GIORNO|DAY|DYA)\s*(\d+)/i);
+      if (g) { day = +g[1]; cols.forEach(w => w.days[day] = []); continue; }
+      if (!day || !cells[0]) continue;
+      const name = cells[0], rest = cells.slice(1);
+      const mk = text => ({ name, text, warm: /riscaldamento|\bpre\b/i.test(name), lift: /riscaldamento|\bpre\b/i.test(name) ? null : /squat/i.test(name) ? 's' : /stacco|regular|sumo/i.test(name) ? 'd' : /^panca(?!.*inclinata)/i.test(name) ? 'b' : null });
+      if (rest.length === 1 && cols.length > 1) {
+        if (rest[0]) cols.forEach(w => w.days[day].push(mk(rest[0])));
+      } else rest.forEach((text, i) => { if (cols[i] && text) cols[i].days[day].push(mk(text)); });
+    }
+  }
+  if (!weeks.length) throw new Error('Non trovo una tabella con almeno due colonne SETT 1.1, SETT 1.2 e righe GIORNO 1.');
+  return sortProgramWeeks(weeks);
+}
+async function parseExcel(file) {
+  if (typeof XLSX === 'undefined') throw new Error('Lettore Excel non disponibile. Controlla la connessione e ricarica la pagina.');
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+  const tables = workbook.SheetNames.map(name => XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: false, defval: '' }));
+  return parseProgramRows(tables);
+}
+async function parsePdf(file) {
+  if (typeof pdfjsLib === 'undefined') throw new Error('Lettore PDF non disponibile. Controlla la connessione e ricarica la pagina.');
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const tables = [];
+  let hasText = false;
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const content = await page.getTextContent();
+    const items = content.items.filter(item => item.str && item.str.trim()).map(item => ({ text: item.str.trim(), x: item.transform[4], y: item.transform[5] }));
+    if (items.length) hasText = true;
+    items.sort((a, b) => b.y - a.y || a.x - b.x);
+    const lines = [];
+    for (const item of items) {
+      let line = lines.find(candidate => Math.abs(candidate.y - item.y) <= 3);
+      if (!line) { line = { y: item.y, items: [] }; lines.push(line); }
+      line.items.push(item);
+    }
+    let weekColumns = null;
+    const rows = [];
+    for (const line of lines) {
+      line.items.sort((a, b) => a.x - b.x);
+      const lineItems = [];
+      for (const item of line.items) {
+        const previous = lineItems[lineItems.length - 1];
+        if (previous && /^(?:SETTIMANA|SETT|WEEK|WK|W)\.?$/i.test(previous.text) && /^\d+(?:\.\d+)?$/.test(item.text)) previous.text += ' ' + item.text;
+        else lineItems.push({ ...item });
+      }
+      const headers = lineItems.filter(item => parseWeekLabel(item.text));
+      if (headers.length >= 2) {
+        weekColumns = headers;
+        const cells = Array(headers.length + 1).fill('');
+        headers.forEach((item, index) => { cells[index + 1] = item.text; });
+        rows.push(cells);
+        continue;
+      }
+      if (!weekColumns) continue;
+      const spacing = weekColumns[1].x - weekColumns[0].x;
+      const firstWeekBoundary = weekColumns[0].x - spacing / 2;
+      const cells = Array(weekColumns.length + 1).fill('');
+      for (const item of lineItems) {
+        let column = 0;
+        if (item.x >= firstWeekBoundary) {
+          let closest = 0;
+          weekColumns.forEach((header, index) => {
+            if (Math.abs(header.x - item.x) < Math.abs(weekColumns[closest].x - item.x)) closest = index;
+          });
+          column = closest + 1;
+        }
+        cells[column] = (cells[column] ? cells[column] + ' ' : '') + item.text;
+      }
+      rows.push(cells);
+    }
+    if (rows.length) tables.push(rows);
+  }
+  if (!hasText) throw new Error('Il PDF non contiene testo selezionabile: i PDF scannerizzati richiedono OCR e non sono importabili.');
+  return parseProgramRows(tables);
+}
 async function parseDocx(file) {
   const z = await JSZip.loadAsync(await file.arrayBuffer());
   const doc = new DOMParser().parseFromString(await z.file('word/document.xml').async('string'), 'application/xml');
@@ -2949,10 +3057,10 @@ async function parseDocx(file) {
     let cols = null, day = null;
     for (const tr of [...tbl.childNodes].filter(n => n.localName === 'tr')) {
       const cells = [...tr.childNodes].filter(n => n.localName === 'tc').map(tc => ({ text: [...tc.getElementsByTagNameNS(NS, 'p')].map(p => [...p.getElementsByTagNameNS(NS, 't')].map(t => t.textContent).join('')).filter(x => x.trim()).join(' ').replace(/\s+/g, ' ').trim() }));
-      const hd = cells.filter(c => /SETT\s*\d+\.\d+/i.test(c.text));
-      if (hd.length >= 2) { cols = hd.map(c => { const l = c.text.match(/\d+\.(\d+)/); const w = { label: c.text.replace(/\s+/g, ' ').trim(), n: +l[1], days: {} }; weeks.push(w); return w }); continue }
+      const hd = cells.filter(c => parseWeekLabel(c.text));
+      if (hd.length >= 2) { cols = hd.map(c => { const label = c.text.replace(/\s+/g, ' ').trim(); const w = { label, n: parseWeekLabel(label).n, days: {} }; weeks.push(w); return w }); continue }
       if (!cols || !cells.length) continue;
-      const g = cells[0].text.match(/^GIORNO\s*(\d+)/i);
+      const g = cells[0].text.match(/^(?:GIORNO|DAY|DYA)\s*(\d+)/i);
       if (g) { day = +g[1]; cols.forEach(w => w.days[day] = []); continue }
       if (!day || !cells[0].text) continue;
       const name = cells[0].text, rest = cells.slice(1);
@@ -2961,14 +3069,7 @@ async function parseDocx(file) {
       else rest.forEach((c, i) => { if (cols[i] && c.text) cols[i].days[day].push(mk(c.text)) });
     }
   }
-  // Ordine per numero dopo il punto ("SETT 1.2" -> 2). Se lo stesso numero compare piu volte
-  // (es. due blocchi 1.1-1.4 e 2.1-2.4 in tabelle diverse) si ordina prima per il numero prima del punto.
-  const _ns = weeks.map(w => w.n);
-  const _collide = new Set(_ns).size !== _ns.length;
-  const _major = w => { const m = String(w.label).match(/(\d+)\.\d+/); return m ? +m[1] : 0; };
-  weeks.sort(_collide ? ((a, b) => _major(a) - _major(b) || a.n - b.n) : ((a, b) => a.n - b.n));
-  if (!weeks.length) throw new Error('Nessuna tabella con settimane trovata');
-  return { weeks, id: null, name: null };
+  return sortProgramWeeks(weeks);
 }
 async function imp(inp) {
   try {
@@ -2976,11 +3077,15 @@ async function imp(inp) {
     if (!file) return;
     if (S.progDraft && !confirm('Hai modifiche non applicate in Programma: caricando un file verranno scartate. Continuare?')) { inp.value = ''; return; }
     const prevProg = S.prog;
-    // archivia scheda attuale (lo storico allenamenti NON si cancella)
+    const extension = file.name.match(/\.(docx|xlsx?|pdf)$/i);
+    if (!extension) throw new Error('Formato non supportato. Scegli un file .docx, .xls, .xlsx o .pdf.');
+    const prog = extension[1].toLowerCase() === 'docx' ? await parseDocx(file)
+      : extension[1].toLowerCase() === 'pdf' ? await parsePdf(file)
+      : await parseExcel(file);
+    prog.fileName = file.name;
+    prog.name = file.name.replace(/\.(docx|xlsx?|pdf)$/i, '');
+    // Archivia la scheda attuale solo dopo che il nuovo file è stato letto correttamente.
     if (S.prog) archiveProg(S.prog);
-    const prog = await parseDocx(file);
-    prog.fileName = /\.docx$/i.test(file.name) ? file.name : (file.name + '.docx');
-    prog.name = prog.fileName.replace(/\.docx$/i, '');
     // stessa scheda (aggiornamento) o scheda nuova? nome file simile e/o esercizi in comune
     const m = matchKnownProg(prog);
     let reuse = false;
@@ -3053,7 +3158,7 @@ async function imp(inp) {
   }
 }
 const coachImg = () => `<div class="coach-wrap"><img src="coach.jpg" alt="Leggi bene – Disciplina oggi, risultati domani" class="coach-img" loading="lazy"></div>`;
-const importCard = () => `<div class="card"><p class="big">Carica la scheda</p><p class="mut">Scegli il file .docx del coach. Viene letto sul tuo telefono.</p><label class="btn pri" style="margin-top:16px;cursor:pointer">Carica file .docx<input type="file" accept=".docx" style="display:none" onchange="imp(this)"></label><p id="err" class="mut"></p></div>${coachImg()}`;
+const importCard = () => `<div class="card"><p class="big">Carica la scheda</p><p class="mut">Scegli il file .docx, Excel o PDF testuale del coach. Viene letto sul tuo telefono.</p><label class="btn pri" style="margin-top:16px;cursor:pointer">Carica file<input type="file" accept=".docx,.xls,.xlsx,.pdf" style="display:none" onchange="imp(this)"></label><p id="err" class="mut"></p></div>${coachImg()}`;
 function cambiaOggi() {
   const w = W();
   if (w) clearCal(w.label, weekdayMon0());
@@ -3940,7 +4045,7 @@ function storico() {
 
   return tools + `<h1>Storico</h1>` + ordered.map(g => {
     const isCurrent = S.prog && g.id === S.prog.id;
-    const fileLabel = /\.docx$/i.test(g.name) ? g.name : (g.name + '.docx');
+    const fileLabel = g.name;
     return `<div class="hist-prog-section">
       <h2 class="hist-prog-title">${isCurrent ? '📌' : '📁'} ${esc(fileLabel)}</h2>
       <p class="mut" style="margin:0 0 10px">${isCurrent ? 'Scheda attuale · ' : ''}${g.items.length} allenament${g.items.length === 1 ? 'o' : 'i'}</p>
@@ -4020,7 +4125,7 @@ function piano() {
   </div>
   <h1>Settimane</h1>${S.prog.weeks.map((w, i) => `${makeEditCard(w.label)}<div class="wk ${i === S.wi ? 'cur' : ''} ${S.dayEdit && S.dayEdit.week === w.label ? 'wk-editing' : ''}" onclick="S.wi=${i};save();render()"><div class="wk-top"><b>${esc(w.label)}</b><button class="res-btn" onclick="resetWk('${w.label}', event)">❌</button></div>${weekDots(w)}</div>`).join('')}
   <p class="mut">Tocca un giorno (Lun–Dom) per impostare allenamento o riposo. Rosso = allenamento · blu = riposo · grigio = non registrato.</p>
-  <h1>Nuova scheda</h1><div class="card"><label class="btn" style="margin:0;cursor:pointer">🔄 Cambia file della scheda<input type="file" accept=".docx" style="display:none" onchange="imp(this)"></label><button type="button" class="btn" style="margin:10px 0 0" onclick="exportBackupJson()">Scarica backup dati (.json)</button><label class="btn" style="margin:10px 0 0 8px;cursor:pointer">Ripristina backup (.json)<input type="file" accept=".json,application/json" style="display:none" onchange="importBackupJson(this)"></label><p id="err" class="mut"></p></div>`;
+  <h1>Nuova scheda</h1><div class="card"><label class="btn" style="margin:0;cursor:pointer">🔄 Cambia file della scheda<input type="file" accept=".docx,.xls,.xlsx,.pdf" style="display:none" onchange="imp(this)"></label><button type="button" class="btn" style="margin:10px 0 0" onclick="exportBackupJson()">Scarica backup dati (.json)</button><label class="btn" style="margin:10px 0 0 8px;cursor:pointer">Ripristina backup (.json)<input type="file" accept=".json,application/json" style="display:none" onchange="importBackupJson(this)"></label><p id="err" class="mut"></p></div>`;
 }
 function resetWk(label, e) {
   e.stopPropagation();
@@ -5168,7 +5273,7 @@ function pgToolsHtml(sel) {
 function programma() {
   if (!S.prog) {
     return `<div class="card"><p class="big">Programma</p><p class="mut">Nessuna scheda caricata.</p>
-      <label class="btn pri" style="cursor:pointer">Carica scheda (.docx)<input type="file" accept=".docx" style="display:none" onchange="imp(this)"></label>
+      <label class="btn pri" style="cursor:pointer">Carica scheda (.docx, Excel, PDF)<input type="file" accept=".docx,.xls,.xlsx,.pdf" style="display:none" onchange="imp(this)"></label>
       <button type="button" class="btn" onclick="pgNewProgram()">Crea scheda da zero</button></div>`;
   }
   pgInit();

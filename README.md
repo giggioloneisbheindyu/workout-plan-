@@ -4,7 +4,7 @@ An installable web app (PWA) for viewing your coach’s training program, loggin
 
 Import a `.docx` program, enter your maxes, and use the four tabs: **Oggi (Today)**, **Piano (Plan)**, **Programma (Program)**, and **Storico (History)**. Document parsing and workout management run in the browser. The project’s APIs handle push notifications.
 
-Documentation updated on **November 17, 2026**.
+Documentation updated on **December 7, 2026**.
 
 The app’s interface is in Italian. This README uses English names and includes the original Italian labels where needed. Keep parser keywords and the iPhone shortcut name exactly as shown.
 
@@ -29,7 +29,7 @@ The app’s interface is in Italian. This README uses English names and includes
 
 ## Quick start
 
-1. Open the app and load your coach’s `.docx` program.
+1. Open the app and load your coach’s `.docx`, `.xls`/`.xlsx`, or text-based `.pdf` program.
 2. In **Plan**, enter your squat, bench press, and deadlift maxes in kg.
 3. In **Today**, choose training or rest. For training, select a program day.
 4. Enter the required values and tap each set when you complete it.
@@ -65,16 +65,18 @@ The calendar is rebuilt from History: deleting or importing a record also update
 
 ## Importing a program
 
-The app reads Word `.docx` files using JSZip. **PDF import is not supported.** JSZip is loaded from cdnjs, so a connection is required to download this dependency.
+The app reads Word `.docx` files using JSZip, Excel `.xls`/`.xlsx` files using SheetJS, and text-based PDFs using PDF.js. These libraries are loaded from cdnjs, so a connection is required to download them. PDF files must contain selectable text; scanned PDFs that need OCR are not supported. Files are parsed in the browser and are not uploaded to a server.
 
 ### Document structure
 
-Use Word tables with:
+Use a table in Word, Excel, or a text-based PDF with:
 
-- a header row containing at least two week columns, such as `SETT 1.1` and `SETT 1.2`;
-- `GIORNO 1`, `GIORNO 2`, etc. rows to separate days;
+- a header row containing at least two week columns, such as `SETT 1.1`, `SETTIMANA 1`, `WEEK 1`, `WK 1`, or `W1` (week columns are sorted by number);
+- `GIORNO 1`, `DAY 1`, or `DYA 1` rows to separate days;
 - one row per exercise, with its name in the first column and each week’s prescription in the following columns;
 - a single prescription cell when the same text should apply to every week.
+
+The same layout is required in every format. In Excel, place the exercise name in the first column and one prescription per week in the following columns. In a PDF, keep each exercise and its weekly prescriptions aligned on one row.
 
 Example, retaining the Italian parser keywords:
 
