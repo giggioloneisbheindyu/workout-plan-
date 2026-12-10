@@ -1,13 +1,65 @@
 const KEY = 'powerapp_v1', AC = ['#e5484d', '#3e8bff', '#e08a00', '#30a46c'], LN = { s: 'Squat', b: 'Panca', d: 'Stacco' };
 let S = {};
 try { S = JSON.parse(localStorage.getItem(KEY)) || {} } catch (e) { }
-S.max = S.max || { s: 210, b: 110, d: 265 }; S.done = S.done || {}; S.chk = S.chk || {}; S.wi = S.wi || 0; S.view = S.view || 'oggi'; S.time = S.time || '17:00'; S.pushOn = S.pushOn || false; S.weekLog = S.weekLog || {}; S.promptedDate = S.promptedDate || null; S.dayModal = S.dayModal || null; S.accLog = S.accLog || {}; S.liftHistory = S.liftHistory || {}; S.restByEx = S.restByEx || {}; S.restDefault = S.restDefault || 120; S.restPicker = S.restPicker || null; S.workoutLog = S.workoutLog || []; S.progCatalog = S.progCatalog || []; S.pianoSession = S.pianoSession || null;
-S.compModal = S.compModal || null; S.restSystemTimer = S.restSystemTimer !== false;
-// popup solo-UI: non si ripristinano all'avvio (si riaprono da soli se servono). compModal e pianoSession restano: contengono dati inseriti a mano
-S.dayModal = null; S.dayEdit = null; S.restPicker = null;
-S.exNotes = S.exNotes || {}; S.nextLoad = S.nextLoad || {};
+function normalizeState() {
+  S.max = S.max || { s: 210, b: 110, d: 265 }; S.done = S.done || {}; S.chk = S.chk || {}; S.wi = S.wi || 0; S.view = S.view || 'oggi'; S.time = S.time || '17:00'; S.pushOn = S.pushOn || false; S.weekLog = S.weekLog || {}; S.promptedDate = S.promptedDate || null; S.dayModal = S.dayModal || null; S.accLog = S.accLog || {}; S.liftHistory = S.liftHistory || {}; S.restByEx = S.restByEx || {}; S.restDefault = S.restDefault || 120; S.restPicker = S.restPicker || null; S.workoutLog = S.workoutLog || []; S.progCatalog = S.progCatalog || []; S.pianoSession = S.pianoSession || null;
+  S.compModal = S.compModal || null; S.restSystemTimer = S.restSystemTimer !== false;
+  S.dayModal = null; S.dayEdit = null; S.restPicker = null;
+  S.exNotes = S.exNotes || {}; S.nextLoad = S.nextLoad || {};
+  S.exLog = S.exLog || {}; S.exAlias = S.exAlias || {}; S.exReg = S.exReg || {};
+  S.preferences = Object.assign({ restBar: true, restStop: true, restSound: true, restNotification: true, forgottenRest: true, reminderSeconds: 120, summary: true }, S.preferences || {});
+}
+normalizeState();
 let _saveWarned = false;
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)) } catch (e) { if (!_saveWarned) { _saveWarned = true; try { alert('Attenzione: impossibile salvare i dati (memoria del browser piena?). Scarica subito un backup dalla scheda Piano.'); } catch (e2) { } } } };
+let _stateDBPromise;
+let _stateSaveQueue = Promise.resolve();
+let _syncingWorkoutDraft = false;
+function stateDB() {
+  if (_stateDBPromise) return _stateDBPromise;
+  _stateDBPromise = new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error('IndexedDB non disponibile')); return; }
+    const req = indexedDB.open('powerapp_state_v1', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('state');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return _stateDBPromise;
+}
+function writeStateToDB(state) {
+  return stateDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction('state', 'readwrite');
+    tx.objectStore('state').put(state, 'app');
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Salvataggio annullato'));
+  }));
+}
+function readStateFromDB() {
+  return stateDB().then(db => new Promise((resolve, reject) => {
+    const req = db.transaction('state', 'readonly').objectStore('state').get('app');
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  }));
+}
+const save = () => {
+  const today = S.today;
+  if (!_syncingWorkoutDraft && S.prog && today && today.type === 'train' && !today.finished &&
+      !today.fromPiano && today.day != null && today.day !== 'comp') {
+    _syncingWorkoutDraft = true;
+    try { logFinishedWorkout(today.week, today.day, null, today.date || dstr(), true); }
+    finally { _syncingWorkoutDraft = false; }
+  }
+  const snapshot = JSON.parse(JSON.stringify(S));
+  let localStorageFailed = false;
+  try { localStorage.setItem(KEY, JSON.stringify(snapshot)); } catch (e) { localStorageFailed = true; }
+  _stateSaveQueue = _stateSaveQueue.then(() => writeStateToDB(snapshot)).catch(e => {
+    if (localStorageFailed && !_saveWarned) {
+      _saveWarned = true;
+      try { alert('Attenzione: impossibile salvare i dati in modo persistente (' + e.message + '). Esporta subito un backup dalla scheda Piano.'); } catch (e2) { }
+    }
+  });
+  return _stateSaveQueue;
+};
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // Valore JS (JSON) sicuro dentro un attributo HTML (onclick="..." o onclick='...'): codifica & < > " ' come entità numeriche
@@ -213,6 +265,7 @@ function rebuildPianoFromStorico() {
 
   (S.workoutLog || []).forEach(entry => {
     if (!entry || !entry.week) return;
+    if (entry.draft) return;
     // Appartiene a questa scheda?
     const sameId = entry.progId && entry.progId === progId;
     const sameFile = !entry.progId && entry.progFileName && String(entry.progFileName).toLowerCase() === fnKey;
@@ -481,7 +534,11 @@ let _compCsv = null; // allenamenti letti dal CSV (solo in memoria)
 const compEmptyRow = () => ({ name: '', sets: '', reps: '', kg: '', note: '', incNext: false, nextKg: '', nextNote: '' });
 function openCompModal(source, week, wd) {
   S.dayModal = null; S.dayEdit = null; S.restPicker = null; _compCsv = null;
-  S.compModal = { source, week, wd, csvIdx: 0, rows: [compEmptyRow(), compEmptyRow(), compEmptyRow()] };
+  const saved = (S.workoutLog || []).find(w => w.draft && w.progId === exCurProgId() && w.week === week && String(w.day) === 'comp');
+  const rows = saved && (saved.exercises || []).length
+    ? saved.exercises.map(e => ({ name:e.name, sets:String((e.sets || []).length || ''), reps:String(e.sets && e.sets[0] && e.sets[0].reps || ''), kg:String(e.sets && e.sets[0] && e.sets[0].kg != null ? e.sets[0].kg : ''), note:e.note || '', incNext:!!(e.nextLoadEnabled || e.nextKg != null), nextKg:String(e.nextKg != null ? e.nextKg : ''), nextNote:e.nextNote || '' }))
+    : [compEmptyRow(), compEmptyRow(), compEmptyRow()];
+  S.compModal = { source, week, wd, csvIdx: 0, rows };
   save(); render();
 }
 function closeCompModal() { S.compModal = null; _compCsv = null; save(); render(); }
@@ -516,15 +573,18 @@ function compOnNameChange(i, name) {
   if (planned && planned.kg != null && (r.kg === '' || r.kg == null)) {
     r.kg = String(planned.kg);
   }
+  saveCompDraftToHistory();
   save(); render();
 }
 function compApplyPlannedKg(i, kg) {
   compSync();
   if (!S.compModal || !S.compModal.rows[i]) return;
   S.compModal.rows[i].kg = String(kg);
+  saveCompDraftToHistory();
   save(); render();
 }
 function compToggleNext(i, checkbox) {
+  compSync();
   const checked = typeof checkbox === 'boolean' ? checkbox : checkbox.checked;
   if (!S.compModal || !S.compModal.rows[i]) return;
   S.compModal.rows[i].incNext = checked;
@@ -539,12 +599,15 @@ function compToggleNext(i, checkbox) {
   if (checkbox && checkbox.closest) {
     checkbox.closest('.comp-inc-label')?.classList.toggle('active', checked);
   }
+  saveCompDraftToHistory();
+  save();
 }
-function compAddRow() { compSync(); S.compModal.rows.push(compEmptyRow()); save(); render(); }
+function compAddRow() { compSync(); S.compModal.rows.push(compEmptyRow()); saveCompDraftToHistory(); save(); render(); }
 function compDelRow(i) {
   compSync();
   S.compModal.rows.splice(i, 1);
   if (!S.compModal.rows.length) S.compModal.rows.push(compEmptyRow());
+  saveCompDraftToHistory();
   save(); render();
 }
 /** righe tabella → esercizi storico (righe consecutive con stesso nome = stesso esercizio) */
@@ -571,12 +634,34 @@ function compRowsToExercises(rows) {
         sets,
         note: String(r.note || '').trim(),
         nextKg: !isNaN(nextKg) ? nextKg : null,
-        nextNote: String(r.nextNote || '').trim()
+        nextNote: String(r.nextNote || '').trim(),
+        nextLoadEnabled: !!r.incNext
       });
     }
   });
   out.forEach(e => e.sets.forEach((s, i) => { s.n = i + 1; }));
   return out;
+}
+function saveCompDraftToHistory() {
+  const m = S.compModal;
+  if (!m) return;
+  const exs = compRowsToExercises(m.rows);
+  const prior = (S.workoutLog || []).find(w => w.draft && w.progId === exCurProgId() && w.week === m.week && String(w.day) === 'comp');
+  const entry = {
+    id: prior ? prior.id : Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+    type: 'train', draft: true, date: dstr(), at: new Date().toISOString(),
+    week: m.week, weekday: m.wd, day: 'comp', title: 'Complementari',
+    progId: exCurProgId() || null, progName: S.prog ? S.prog.name : 'Scheda',
+    progFileName: S.prog ? displayProgFileName(S.prog) : null,
+    exercises: exs, fromPiano: !exs.length
+  };
+  S.workoutLog = (S.workoutLog || []).filter(w => w !== prior);
+  S.workoutLog.unshift(entry);
+}
+function compChanged() {
+  compSync();
+  saveCompDraftToHistory();
+  save();
 }
 function saveCompModal(empty) {
   compSync();
@@ -650,6 +735,7 @@ function compUseCsv(idx) {
   S.compModal.csvIdx = idx;
   S.compModal.rows = csvWorkoutToRows(_compCsv[idx]);
   if (!S.compModal.rows.length) S.compModal.rows = [compEmptyRow()];
+  saveCompDraftToHistory();
   save(); render();
 }
 function compPickCsv(input) {
@@ -685,22 +771,22 @@ function compModalHtml() {
       <input type="text" data-c="name" list="comp-names" placeholder="Esercizio" value="${esc(r.name)}" onchange="compOnNameChange(${i}, this.value)">
       ${plannedHint}
     </td>
-    <td><input type="number" inputmode="numeric" data-c="sets" placeholder="Serie" value="${esc(r.sets)}"></td>
-    <td><input type="number" inputmode="numeric" data-c="reps" placeholder="Rep" value="${esc(r.reps)}"></td>
-    <td><input type="text" inputmode="decimal" data-c="kg" placeholder="${planned ? esc(String(planned.kg)) : 'Kg'}" value="${esc(r.kg)}"></td>
+    <td><input type="number" inputmode="numeric" data-c="sets" placeholder="Serie" value="${esc(r.sets)}" oninput="compChanged()"></td>
+    <td><input type="number" inputmode="numeric" data-c="reps" placeholder="Rep" value="${esc(r.reps)}" oninput="compChanged()"></td>
+    <td><input type="text" inputmode="decimal" data-c="kg" placeholder="${planned ? esc(String(planned.kg)) : 'Kg'}" value="${esc(r.kg)}" oninput="compChanged()"></td>
     <td><button type="button" class="comp-del" onclick="compDelRow(${i})" aria-label="Elimina riga">✕</button></td>
   </tr>
   <tr class="comp-note-row">
     <td colspan="5">
-      <input type="text" class="comp-note-input" data-c="note" placeholder="Note su ${esc(r.name || 'questo esercizio')}…" value="${esc(r.note || '')}">
+      <input type="text" class="comp-note-input" data-c="note" placeholder="Note su ${esc(r.name || 'questo esercizio')}…" value="${esc(r.note || '')}" oninput="compChanged()">
       <div class="comp-next-wrap">
         <label class="comp-inc-label ${nextChecked ? 'active' : ''}">
           <input type="checkbox" data-c="incNext" ${nextChecked} onchange="compToggleNext(${i}, this)">
           <span>Modificare il carico la prossima volta?</span>
         </label>
         <div class="comp-next-inputs ${nextHidden}" id="comp-next-inputs-${i}">
-          <input type="number" step="0.5" inputmode="decimal" data-c="nextKg" placeholder="Nuovo kg (es. 25)" value="${esc(String(r.nextKg != null ? r.nextKg : ''))}">
-          <input type="text" data-c="nextNote" placeholder="Nota per la prossima volta (facoltativa)" value="${esc(r.nextNote || '')}">
+          <input type="number" step="0.5" inputmode="decimal" data-c="nextKg" placeholder="Nuovo kg (es. 25)" value="${esc(String(r.nextKg != null ? r.nextKg : ''))}" oninput="compChanged()">
+          <input type="text" data-c="nextNote" placeholder="Nota per la prossima volta (facoltativa)" value="${esc(r.nextNote || '')}" oninput="compChanged()">
         </div>
       </div>
     </td>
@@ -1088,13 +1174,114 @@ function matchKnownProg(prog) {
 const newProgId = () => 'p_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 /* ----- backup e salvataggio ----- */
+function getExIdFromState(state, name) {
+  const key = exNorm(name).key;
+  const alias = state.exAlias && state.exAlias[key];
+  if (alias) return alias;
+  const id = Object.keys(state.exReg || {}).find(k => state.exReg[k].name === name ||
+    (state.exLog[k] && (state.exLog[k].name === name || (state.exLog[k].aliases || []).includes(name))));
+  return id || key;
+}
+function exerciseForNoteKey(state, key) {
+  const [progId, week, day, slot] = String(key || '').split('|');
+  if (!slot) return null;
+  const workout = (state.workoutLog || []).find(w =>
+    (String(w.progId || '') === progId || (!w.progId && state.prog && state.prog.id === progId)) &&
+    String(w.week) === week && String(w.day) === day &&
+    (w.exercises || []).some(e => e.noteImageKey === key)
+  ) || (state.workoutLog || []).find(w =>
+    (String(w.progId || '') === progId || (!w.progId && state.prog && state.prog.id === progId)) &&
+    String(w.week) === week && String(w.day) === day
+  );
+  if (!workout) return null;
+  let exercise = (workout.exercises || []).find(e => e.noteImageKey === key);
+  if (exercise) return { workout, exercise };
+  const ordinalMatch = slot.match(/#(\d+)$/);
+  const exId = ordinalMatch ? slot.slice(0, ordinalMatch.index) : slot;
+  const ordinal = ordinalMatch ? Number(ordinalMatch[1]) : 0;
+  exercise = (workout.exercises || []).filter(e => getExIdFromState(state, e.name) === exId)[ordinal];
+  if (exercise) exercise.noteImageKey = key;
+  return exercise ? { workout, exercise } : null;
+}
+async function migrateLegacyHistoryData(state = S) {
+  const refsByKey = state.noteImages || {};
+  for (const [key, refs] of Object.entries(refsByKey)) {
+    if (Array.isArray(refs) && !refs.length) { delete refsByKey[key]; continue; }
+    const target = exerciseForNoteKey(state, key);
+    const exercise = target && target.exercise;
+    if (!exercise) throw new Error('Foto non associata a una sessione: ' + key);
+    if (!Array.isArray(refs)) throw new Error('Riferimento foto non valido: ' + key);
+    const photos = [];
+    for (const ref of refs) {
+      if (ref && typeof ref.data === 'string') photos.push({ data: ref.data, name: ref.name || 'Foto esercizio' });
+      else if (ref && ref.id) {
+        const rec = await mediaGet(ref.id);
+        if (!rec || !rec.data) throw new Error('Foto non disponibile nello storico: ' + (ref.name || ref.id));
+        photos.push({ data: rec.data, name: ref.name || rec.name || 'Foto esercizio' });
+      }
+    }
+    exercise.photos = (exercise.photos || []).concat(photos);
+    delete refsByKey[key];
+  }
+  for (const [key, note] of Object.entries(state.exNotes || {})) {
+    const parts = key.split('|');
+    if (parts.length !== 4) continue;
+    const [progId, week, day, slot] = parts;
+    const ordinalMatch = slot.match(/#(\d+)$/);
+    const exId = ordinalMatch ? slot.slice(0, ordinalMatch.index) : slot;
+    const ordinal = ordinalMatch ? Number(ordinalMatch[1]) : 0;
+    const workout = (state.workoutLog || []).find(w => String(w.progId || '') === progId && String(w.week) === week && String(w.day) === day);
+    const matches = workout ? (workout.exercises || []).filter(e => getExIdFromState(state, e.name) === exId) : [];
+    if (matches[ordinal]) { matches[ordinal].note = note; delete state.exNotes[key]; }
+  }
+  for (const [key, plan] of Object.entries(state.nextLoad || {})) {
+    const parts = key.split('|');
+    if (parts.length !== 4 || !plan) continue;
+    const [progId, week, day, exId] = parts;
+    const workout = (state.workoutLog || []).find(w => String(w.progId || '') === progId && String(w.week) === week && String(w.day) === day);
+    const exercise = workout && (workout.exercises || []).find(e => getExIdFromState(state, e.name) === exId);
+    if (exercise) {
+      exercise.nextLoadEnabled = true;
+      exercise.nextKg = plan.kg != null ? plan.kg : null;
+      exercise.nextNote = plan.note || '';
+      exercise.nextSides = plan.sides || null;
+      delete state.nextLoad[key];
+    }
+  }
+  delete state.noteImages;
+  return state;
+}
+async function attachLegacyBackupMedia(data) {
+  const media = new Map((data._media || []).filter(x => x && x.id).map(x => [x.id, x]));
+  for (const [key, refs] of Object.entries(data.noteImages || {})) {
+    if (Array.isArray(refs) && !refs.length) { delete data.noteImages[key]; continue; }
+    const target = exerciseForNoteKey(data, key);
+    const exercise = target && target.exercise;
+    if (!exercise) throw new Error('Foto non associata a una sessione nel backup: ' + key);
+    if (!Array.isArray(refs)) throw new Error('Riferimento foto non valido nel backup: ' + key);
+    exercise.photos = exercise.photos || [];
+    for (const ref of refs) {
+      const rec = ref && (ref.data ? ref : media.get(ref.id));
+      if (!rec || !rec.data) throw new Error('Foto mancante nel backup: ' + (ref && (ref.name || ref.id) || 'sconosciuta'));
+      exercise.photos.push({ data: rec.data, name: ref.name || rec.name || 'Foto esercizio' });
+    }
+    delete data.noteImages[key];
+  }
+  if (Object.keys(data.noteImages || {}).length) throw new Error('Alcune foto del backup non sono associate a una sessione.');
+  delete data.noteImages;
+  delete data._media;
+  return migrateLegacyHistoryData(data);
+}
 async function exportBackupJson() {
   try {
+    const migrated = JSON.parse(JSON.stringify(S));
+    await migrateLegacyHistoryData(migrated);
+    S = migrated;
+    await save();
     const snapshot=JSON.parse(JSON.stringify(S));
-    const refs=Object.values(snapshot.noteImages || {}).flat();
-    const media=[];
-    for (const id of [...new Set(refs.map(r=>r.id))]) { const rec=await mediaGet(id); if (!rec) throw new Error('Manca una foto: '+id); media.push(rec); }
-    snapshot._media=media; snapshot.backupVersion=3;
+    delete snapshot.noteImages;
+    delete snapshot._media;
+    snapshot.backupVersion=4;
     downloadData(JSON.stringify(snapshot),'application/json','powerlifting-backup-'+dstr()+'.json');
   } catch(e) { alert('Backup non riuscito: '+e.message); }
 }
@@ -1107,20 +1294,16 @@ async function importBackupJson(input) {
     const data=JSON.parse(await file.text());
     if (!data || Array.isArray(data) || typeof data!=='object' || !(data.prog || Array.isArray(data.workoutLog) || data.exLog)) throw new Error('File di backup non valido');
     if (!confirm('Ripristinare il backup e sostituire i dati attuali?')) return;
-    const old=localStorage.getItem(KEY);
-    const media=data._media || []; if (!Array.isArray(media)) throw new Error('Archivio foto non valido');
-    // Use fresh image identifiers: a failed restore cannot overwrite the current photos.
-    const ids=new Map();
-    for (const rec of media) {
-      if (!rec || typeof rec.id!=='string' || typeof rec.data!=='string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rec.data)) throw new Error('Foto del backup non valida');
-      const id='restore_'+Date.now().toString(36)+Math.random().toString(36).slice(2); ids.set(rec.id,id);
-      await mediaPut({...rec,id});
+    await attachLegacyBackupMedia(data);
+    for (const workout of data.workoutLog || []) for (const exercise of workout.exercises || []) {
+      for (const photo of exercise.photos || []) {
+        if (!photo || typeof photo.data !== 'string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo.data)) throw new Error('Foto del backup non valida');
+      }
     }
-    Object.values(data.noteImages || {}).forEach(refs=>refs.forEach(ref=>{ if (ids.has(ref.id)) ref.id=ids.get(ref.id); }));
-    delete data._media;
     data.dayModal=null; data.dayEdit=null; data.restPicker=null; data.compModal=null; data.pianoSession=null;
-    try { localStorage.setItem(KEY,JSON.stringify(data)); } catch(e) { if (old!=null) localStorage.setItem(KEY,old); throw e; }
-    cancelRestTimer(); localStorage.setItem(KEY,JSON.stringify(data)); reloadApp();
+    await writeStateToDB(data);
+    try { localStorage.setItem(KEY,JSON.stringify(data)); } catch(e) { /* IndexedDB is the primary store. */ }
+    cancelRestTimer(); reloadApp();
   } catch(e) { alert('Ripristino non riuscito: '+e.message); }
   finally { input.value=''; }
 }
@@ -2132,7 +2315,9 @@ function saveSessionLogs(week, day, exercises) {
 /* ===== Note per esercizi e pianificazione carico prossima sessione ===== */
 function getExNoteKey(week, day, i) { return exCurProgId() + '|' + week + '|' + day + '|' + accSlot(week, day, i); }
 function getExNote(week, day, i) {
-  return (S.exNotes && S.exNotes[getExNoteKey(week, day, i)]) || '';
+  const key = getExNoteKey(week, day, i);
+  const target = workoutExerciseByNoteKey(key);
+  return target ? (target.exercise.note || '') : ((S.exNotes && S.exNotes[key]) || '');
 }
 function noteTextHtml(text) {
   const re = /https?:\/\/[^\s<>"']+/g;
@@ -2156,37 +2341,53 @@ function previousExerciseNotesHtml(week, day, i, exercise) {
     }
     return !w.date || w.date <= (cur.date || dstr());
   };
-  const add = (w, note, key) => {
-    if (!eligible(w) || (!note && !(S.noteImages && S.noteImages[key] && S.noteImages[key].length))) return;
+  const add = (w, ex) => {
+    const note = ex.note || '';
+    const photos = Array.isArray(ex.photos) ? ex.photos : ((S.noteImages && S.noteImages[ex.noteImageKey]) || []);
+    if (!eligible(w) || (!note && !photos.length)) return;
     const id = [w.progId, w.week, w.day, w.date].join('|');
     if (seen.has(id)) return;
-    seen.add(id); items.push({ w, note, key });
+    const visibleIndex = (w.exercises || []).filter(x => !x.warm).indexOf(ex);
+    seen.add(id); items.push({ w, note, photos, index: visibleIndex });
   };
   const ordinal = Number((accSlot(week, day, i).match(/#(\d+)$/) || [])[1] || 0);
   (S.workoutLog || []).forEach(w => {
-    const matches = (w.exercises || []).filter(e => getExId(e.name) === getExId(exercise.name));
+    const matches = (w.exercises || []).map((e,index) => ({ e,index })).filter(x => getExId(x.e.name) === getExId(exercise.name));
     const e = matches[ordinal];
-    if (e) add(w, e.note || '', e.noteImageKey || '');
+    if (e) add(w, e.e);
   });
-  exEntriesFor(exercise.name).forEach(en => add(en, en.note || '', ''));
   items.sort((a,b) => String(b.w.date || '').localeCompare(String(a.w.date || '')));
   if (!items.length) return '';
-  return '<details class="previous-exercise-notes" open><summary>Note degli allenamenti precedenti</summary>' + items.map(({w,note,key}, n) =>
+  return '<details class="previous-exercise-notes" open><summary>Note degli allenamenti precedenti</summary>' + items.map(({w,note,photos,index}, n) =>
     '<details class="previous-note" ' + (n === 0 ? 'open' : '') + '><summary>' + esc([exFmtDate(w.date), w.week, w.day != null ? 'Giorno ' + w.day : ''].filter(Boolean).join(' · ')) + '</summary>' +
     (note ? '<div class="note-text">' + noteTextHtml(note) + '</div>' : '') +
-    (key ? '<div class="note-gallery history-gallery" data-note-key="' + esc(key) + '"></div>' : '') + '</details>'
+    (photos.length ? '<div class="note-gallery history-gallery" data-workout-id="' + esc(w.id) + '" data-exercise-index="' + index + '"></div>' : '') + '</details>'
   ).join('') + '</details>';
 }
+function workoutExerciseByNoteKey(key) {
+  const [progId, week, day] = String(key || '').split('|');
+  for (const workout of S.workoutLog || []) {
+    if (String(workout.progId || '') !== progId || String(workout.week) !== week || String(workout.day) !== day) continue;
+    const index = (workout.exercises || []).findIndex(e => e.noteImageKey === key);
+    if (index >= 0) return { workout, exercise: workout.exercises[index], index };
+  }
+  return null;
+}
+function workoutExerciseById(workoutId, visibleIndex) {
+  const workout = (S.workoutLog || []).find(w => String(w.id) === String(workoutId));
+  if (!workout) return null;
+  const exercises = (workout.exercises || []).map((exercise,index) => ({ exercise,index })).filter(x => !x.exercise.warm);
+  const found = exercises[visibleIndex];
+  return found ? { workout, exercise: found.exercise, index: found.index } : null;
+}
 function setExNote(week, day, i, text) {
-  S.exNotes[getExNoteKey(week, day, i)] = String(text || '');
+  const note = String(text || ''), key = getExNoteKey(week, day, i);
+  S.exNotes[key] = note;
+  saveWorkoutDraftForCurrentSession(week, day);
   const e = sessionExercise(week, day, i);
   if (e) {
-    const slot = accSlot(week, day, i);
-    (S.workoutLog || []).filter(w => w.progId === exCurProgId() && w.week === week && String(w.day) === String(day)).forEach(w => {
-      const matches = (w.exercises || []).filter(ex => getExId(ex.name) === getExId(e.name));
-      const ordinal = Number((slot.match(/#(\d+)$/) || [])[1] || 0);
-      if (matches[ordinal]) matches[ordinal].note = String(text || '');
-    });
+    const target = workoutExerciseByNoteKey(key);
+    if (target) { target.exercise.note = note; delete S.exNotes[key]; }
     exEntriesFor(e.name).filter(en => exSameSession(en, exCur(week, day))).forEach(en => en.note = String(text || ''));
   }
   save();
@@ -2196,8 +2397,14 @@ function getNextLoadKey(exerciseName, week, day) {
 }
 /** Bozza "aumenta il carico la prossima volta" della sessione in corso; alla chiusura finisce nella entry del log esercizio. */
 function getNextLoadPlan(exerciseName, week, day) {
-  if (!S.nextLoad || week == null || day == null) return null;
-  return S.nextLoad[getNextLoadKey(exerciseName, week, day)] || null;
+  if (week == null || day == null) return null;
+  const id = getExId(exerciseName);
+  const workout = (S.workoutLog || []).find(w => w.progId === exCurProgId() && w.week === week && String(w.day) === String(day));
+  const exercise = workout && (workout.exercises || []).find(e => getExId(e.name) === id);
+  if (exercise && (exercise.nextLoadEnabled || exercise.nextKg != null)) {
+    return { kg: exercise.nextKg, note: exercise.nextNote || '', sides: exercise.nextSides || null };
+  }
+  return (S.nextLoad && S.nextLoad[getNextLoadKey(exerciseName, week, day)]) || null;
 }
 function setNextLoadPlan(exerciseName, increase, kg, note, week, day, sides) {
   if (week == null || day == null) return;
@@ -2213,7 +2420,9 @@ function setNextLoadPlan(exerciseName, increase, kg, note, week, day, sides) {
   }
   const plan=S.nextLoad[key];
   exEntriesFor(exerciseName).filter(en=>exSameSession(en,exCur(week,day))).forEach(en=>{en.nextKg=plan ? plan.kg : null;en.nextNote=plan ? plan.note : '';en.nextSides=plan ? plan.sides : null;});
-  (S.workoutLog || []).filter(w=>w.progId===exCurProgId() && w.week===week && String(w.day)===String(day)).forEach(w=>(w.exercises || []).filter(e=>getExId(e.name)===getExId(exerciseName)).forEach(e=>{e.nextKg=plan ? plan.kg : null;e.nextNote=plan ? plan.note : '';e.nextSides=plan ? plan.sides : null;}));
+  (S.workoutLog || []).filter(w=>w.progId===exCurProgId() && w.week===week && String(w.day)===String(day)).forEach(w=>(w.exercises || []).filter(e=>getExId(e.name)===getExId(exerciseName)).forEach(e=>{e.nextKg=plan ? plan.kg : null;e.nextNote=plan ? plan.note : '';e.nextSides=plan ? plan.sides : null;e.nextLoadEnabled=!!plan;}));
+  saveWorkoutDraftForCurrentSession(week, day);
+  if ((S.workoutLog || []).some(w => w.progId === exCurProgId() && w.week === week && String(w.day) === String(day) && (w.exercises || []).some(e => getExId(e.name) === getExId(exerciseName)))) delete S.nextLoad[key];
   save();
 }
 function onToggleNextLoad(checkbox) {
@@ -2236,7 +2445,7 @@ function onToggleNextLoad(checkbox) {
       const noteInp = form.querySelector('.next-load-note-input');
       const kg = kgInp ? kgInp.value : '';
       const note = noteInp ? noteInp.value : '';
-      if (kg) setNextLoadPlan(exName, true, kg, note, week, day);
+      setNextLoadPlan(exName, true, kg, note, week, day);
       if (kgInp) setTimeout(() => kgInp.focus(), 50);
     }
   }
@@ -3294,7 +3503,7 @@ function tg(i) {
   save();
   render();
 }
-function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
+function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride, draft = false) {
   const w = S.prog && S.prog.weeks.find(x => x.label === weekLabel);
   if (!w || day == null || day === 'comp') return;
   const exs = dayExercises(w, day);
@@ -3305,15 +3514,22 @@ function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
   const _date = dateOverride || dstr();
   const wd = weekdayOverride != null ? Number(weekdayOverride)
     : (dateOverride ? weekdayMon0(new Date(dateOverride + 'T12:00:00')) : weekdayMon0());
+  const priorDraft = (S.workoutLog || []).find(x => x.draft && x.progId === (S.prog && S.prog.id) &&
+    String(x.week) === String(weekLabel) && String(x.day) === String(day) && x.date === _date);
   const _ak = accKey(weekLabel, day);
   const _keepAcc = S.accLog && S.accLog[_ak] ? JSON.parse(JSON.stringify(S.accLog[_ak])) : null;
-  removeWorkoutLogByWeekDay(weekLabel, day, S.prog && S.prog.id);
-  removeStoricoByWeekWeekday(weekLabel, wd, S.prog && S.prog.id);
+  if (draft) {
+    S.workoutLog = (S.workoutLog || []).filter(x => x !== priorDraft);
+  } else {
+    removeWorkoutLogByWeekDay(weekLabel, day, S.prog && S.prog.id);
+    removeStoricoByWeekWeekday(weekLabel, wd, S.prog && S.prog.id);
+  }
   if (_keepAcc) { S.accLog = S.accLog || {}; S.accLog[_ak] = _keepAcc; }
 
   const entry = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+    id: priorDraft ? priorDraft.id : Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
     type: 'train',
+    ...(draft ? { draft: true } : {}),
     durationSeconds: !isPastEntry() && S.today && S.today.startedAt ? Math.max(0, Math.round((Date.now() - S.today.startedAt) / 1000)) : null,
     date: _date,
     at: new Date().toISOString(),
@@ -3325,6 +3541,8 @@ function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
     progName: S.prog ? S.prog.name : 'Scheda',
     progFileName: S.prog ? displayProgFileName(S.prog) : 'Scheda.docx',
     exercises: exs.map((e, i) => {
+      const oldExercise = priorDraft && (priorDraft.exercises || []).find(x => x.sid && x.sid === e.sid) ||
+        priorDraft && priorDraft.exercises && priorDraft.exercises[i];
       let sets = null;
       if (!e.warm) {
         let lift = e.lift;
@@ -3384,8 +3602,12 @@ function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
           };
         });
       }
-      const exNote = getExNote(weekLabel, day, i);
-      const nextPlan = isAccessory(e) ? getNextLoadPlan(e.name, weekLabel, day) : null;
+      const exNote = getExNote(weekLabel, day, i) || (oldExercise && oldExercise.note) || '';
+      const nextPlan = isAccessory(e)
+        ? (getNextLoadPlan(e.name, weekLabel, day) || (oldExercise && oldExercise.nextLoadEnabled
+          ? { kg: oldExercise.nextKg, note: oldExercise.nextNote, sides: oldExercise.nextSides }
+          : null))
+        : null;
       return {
         sid: e.sid || null,
         name: e.name,
@@ -3399,6 +3621,8 @@ function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
         nextKg: nextPlan && nextPlan.kg != null ? nextPlan.kg : null,
         nextNote: nextPlan && nextPlan.note || '',
         nextSides: nextPlan && nextPlan.sides || null,
+        nextLoadEnabled: !!nextPlan,
+        photos: oldExercise && Array.isArray(oldExercise.photos) ? oldExercise.photos : [],
       };
     }),
   };
@@ -3406,6 +3630,11 @@ function logFinishedWorkout(weekLabel, day, weekdayOverride, dateOverride) {
   S.workoutLog = S.workoutLog || [];
   S.workoutLog.unshift(entry);
   // Keep the complete workout history.
+}
+function saveWorkoutDraftForCurrentSession(week, day) {
+  const t = S.today;
+  if (!t || t.type !== 'train' || t.finished || String(t.week) !== String(week) || String(t.day) !== String(day)) return;
+  logFinishedWorkout(week, day, null, t.date || dstr(), true);
 }
 function deleteWorkoutLog(id) {
   if (!confirm('Eliminare questa voce dallo storico?\nIl Piano si aggiornerà di conseguenza.')) return;
@@ -3690,7 +3919,7 @@ function exportWorkoutCsv() {
     alert('Nessun allenamento nello storico da esportare.');
     return;
   }
-  const headers = ['workout_id', 'date', 'at', 'prog_id', 'prog_name', 'week', 'day', 'title', 'exercise', 'warm', 'main', 'exercise_done', 'set_n', 'kg', 'reps', 'set_done', 'kg_l', 'reps_l', 'kg_r', 'reps_r'];
+  const headers = ['workout_id', 'date', 'at', 'prog_id', 'prog_name', 'week', 'day', 'title', 'exercise', 'warm', 'main', 'exercise_done', 'set_n', 'kg', 'reps', 'set_done', 'kg_l', 'reps_l', 'kg_r', 'reps_r', 'note', 'next_load_enabled', 'next_kg', 'next_note', 'next_sides', 'photos', 'draft'];
   const lines = [headers.join(',')];
   const cv = v => (v != null && v !== '' ? v : '');
   list.forEach(w => {
@@ -3717,7 +3946,14 @@ function exportWorkoutCsv() {
           st.kg != null && st.kg !== '' ? st.kg : '',
           st.reps != null && st.reps !== '' ? st.reps : '',
           st.done ? 1 : 0,
-          cv(st.L && st.L.kg), cv(st.L && st.L.reps), cv(st.R && st.R.kg), cv(st.R && st.R.reps)
+          cv(st.L && st.L.kg), cv(st.L && st.L.reps), cv(st.R && st.R.kg), cv(st.R && st.R.reps),
+          si === 0 ? csvEsc(e.note || '') : '',
+          si === 0 ? (e.nextLoadEnabled || e.nextKg != null ? 1 : 0) : '',
+          si === 0 ? cv(e.nextKg) : '',
+          si === 0 ? csvEsc(e.nextNote || '') : '',
+          si === 0 ? csvEsc(e.nextSides ? JSON.stringify(e.nextSides) : '') : '',
+          si === 0 ? csvEsc(e.photos && e.photos.length ? JSON.stringify(e.photos) : '') : '',
+          w.draft ? 1 : 0
         ].join(','));
       });
     });
@@ -3775,7 +4011,14 @@ function workoutsFromCsvRows(rows) {
       set_n: ['set_n', 'serie', 'set', 'n'],
       kg: ['kg', 'weight', 'peso'],
       reps: ['reps', 'rip', 'rep', 'ripetizioni'],
-      set_done: ['set_done', 'done', 'fatta']
+      set_done: ['set_done', 'done', 'fatta'],
+      next_load_enabled: ['next_load_enabled', 'next_enabled'],
+      next_kg: ['next_kg', 'next_load_kg'],
+      next_note: ['next_note', 'next_load_note'],
+      next_sides: ['next_sides'],
+      photos: ['photos', 'note_photos'],
+      note: ['note', 'exercise_note', 'note_text'],
+      draft: ['draft', 'is_draft']
     };
     const list = alts[name] || [name];
     for (const a of list) {
@@ -3792,6 +4035,8 @@ function workoutsFromCsvRows(rows) {
   const iProgId = header.indexOf('prog_id'), iProgName = header.indexOf('prog_name');
   const iWarm = col('warm'), iMain = col('main'), iExDone = col('exercise_done');
   const iSetN = col('set_n'), iKg = col('kg'), iReps = col('reps'), iSetDone = col('set_done');
+  const iNote = col('note'), iNextEnabled = col('next_load_enabled'), iNextKg = col('next_kg');
+  const iNextNote = col('next_note'), iNextSides = col('next_sides'), iPhotos = col('photos'), iDraft = col('draft');
   const iKgL = header.indexOf('kg_l'), iRepsL = header.indexOf('reps_l'), iKgR = header.indexOf('kg_r'), iRepsR = header.indexOf('reps_r');
 
   const map = new Map(); // key = id or date|week|day
@@ -3810,6 +4055,7 @@ function workoutsFromCsvRows(rows) {
         at: iAt >= 0 ? String(row[iAt] || '').trim() : new Date().toISOString(),
         week: week,
         day: /^\d+$/.test(day) ? Number(day) : day,
+        draft: iDraft >= 0 && (row[iDraft] === '1' || row[iDraft] === 'true'),
         title: iTitle >= 0 ? String(row[iTitle] || '').trim() : '',
         progId: iProgId >= 0 ? String(row[iProgId] || '').trim() : '',
         progName: iProgName >= 0 ? String(row[iProgName] || '').trim() : '',
@@ -3824,10 +4070,22 @@ function workoutsFromCsvRows(rows) {
         warm: iWarm >= 0 ? (row[iWarm] === '1' || row[iWarm] === 'true') : false,
         main: iMain >= 0 ? (row[iMain] === '1' || row[iMain] === 'true') : false,
         done: iExDone >= 0 ? (row[iExDone] === '1' || row[iExDone] === 'true') : false,
-        sets: []
+        sets: [],
+        note: iNote >= 0 ? String(row[iNote] || '') : '',
+        nextLoadEnabled: iNextEnabled >= 0 ? (row[iNextEnabled] === '1' || row[iNextEnabled] === 'true') : false,
+        nextKg: iNextKg >= 0 && row[iNextKg] !== '' ? parseFloat(String(row[iNextKg]).replace(',', '.')) : null,
+        nextNote: iNextNote >= 0 ? String(row[iNextNote] || '') : '',
+        nextSides: iNextSides >= 0 && row[iNextSides] ? JSON.parse(row[iNextSides]) : null,
+        photos: iPhotos >= 0 && row[iPhotos] ? JSON.parse(row[iPhotos]) : []
       };
       w.exercises.push(ex);
     }
+    if (iNote >= 0 && row[iNote] !== '') ex.note = String(row[iNote]);
+    if (iNextEnabled >= 0 && row[iNextEnabled] !== '') ex.nextLoadEnabled = row[iNextEnabled] === '1' || row[iNextEnabled] === 'true';
+    if (iNextKg >= 0 && row[iNextKg] !== '') ex.nextKg = parseFloat(String(row[iNextKg]).replace(',', '.'));
+    if (iNextNote >= 0 && row[iNextNote] !== '') ex.nextNote = String(row[iNextNote]);
+    if (iNextSides >= 0 && row[iNextSides]) ex.nextSides = JSON.parse(row[iNextSides]);
+    if (iPhotos >= 0 && row[iPhotos]) ex.photos = JSON.parse(row[iPhotos]);
     const sn = iSetN >= 0 && row[iSetN] !== '' ? Number(row[iSetN]) : (ex.sets.length + 1);
     const kgRaw = iKg >= 0 ? row[iKg] : '';
     const repsRaw = iReps >= 0 ? row[iReps] : '';
@@ -3848,7 +4106,15 @@ function workoutsFromCsvRows(rows) {
       done: iSetDone >= 0 ? (row[iSetDone] === '1' || row[iSetDone] === 'true') : false
     });
   }
-  return [...map.values()];
+  const workouts = [...map.values()];
+  workouts.forEach(w => (w.exercises || []).forEach(e => {
+    if (e.nextKg != null && !Number.isFinite(e.nextKg)) throw new Error('Carico successivo non valido nel CSV.');
+    if (!Array.isArray(e.photos)) throw new Error('Foto non valide nel CSV.');
+    e.photos.forEach(photo => {
+      if (!photo || typeof photo.data !== 'string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo.data)) throw new Error('Foto non valida nel CSV.');
+    });
+  }));
+  return workouts;
 }
 function importWorkoutCsvFile(input) {
   const file = input && input.files && input.files[0];
@@ -3945,7 +4211,7 @@ function storico() {
   const list = S.workoutLog || [];
   const tools = `<div class="card hist-tools">
     <p class="big" style="font-size:16px;margin:0 0 8px">Esporta / Importa</p>
-    <p class="mut" style="margin-bottom:10px">CSV con kg e rip di ogni serie. L'import deve corrispondere a una scheda presente in app (attuale o precedenti). Se sostituisci, il CSV deve includere tutte le schede già nello storico.</p>
+    <p class="mut" style="margin-bottom:10px">CSV con serie, note, link, foto e carico previsto. Le foto sono incorporate e possono rendere il file grande. L'import deve corrispondere a una scheda presente in app.</p>
     <button type="button" class="pri" onclick="exportWorkoutCsv()">⬇️ Esporta storico CSV</button>
     <button type="button" onclick="exportHevyCsv()">⬇️ CSV per Hevy (formato Strong)</button>
     <p class="mut">In Hevy: Import Strong CSV, unità kg. I file convertiti non sono ufficialmente supportati da Hevy.</p>
@@ -4021,9 +4287,11 @@ function storico() {
         setsHtml = `<p class="mut hist-nosets">Nessun carico registrato</p>`;
       }
       let noteHtml = '';
-      if (e.noteImageKey && S.noteImages && S.noteImages[e.noteImageKey] && S.noteImages[e.noteImageKey].length) noteHtml += '<div class="note-gallery history-gallery" data-note-key="' + esc(e.noteImageKey) + '"></div>';
+      if ((Array.isArray(e.photos) && e.photos.length) || (e.noteImageKey && S.noteImages && S.noteImages[e.noteImageKey] && S.noteImages[e.noteImageKey].length)) {
+        noteHtml += '<div class="note-gallery history-gallery" data-workout-id="' + esc(w.id) + '" data-exercise-index="' + ei + '"></div>';
+      }
       if (e.note) noteHtml += `<div class="hist-ex-note note-text"><span class="hist-note-icon">📝</span> ${noteTextHtml(e.note)}</div>`;
-      if (e.nextKg != null) noteHtml += `<div class="hist-ex-next"><span class="hist-next-icon">📌</span> Prossima volta: <b>${esc(String(e.nextKg))} kg</b>${e.nextNote ? ' — ' + esc(e.nextNote) : ''}</div>`;
+      if (e.nextLoadEnabled || e.nextKg != null) noteHtml += `<div class="hist-ex-next"><span class="hist-next-icon">📌</span> Prossima volta: ${e.nextKg != null ? '<b>' + esc(String(e.nextKg)) + ' kg</b>' : 'carico da definire'}${e.nextNote ? ' — ' + esc(e.nextNote) : ''}</div>`;
       return `<div class="hist-ex-block ${e.done ? 'ok' : ''}">
         <div class="hist-ex-name">${e.done ? '✓ ' : ''}${esc(e.name)}</div>
         ${setsHtml}
@@ -4038,7 +4306,7 @@ function storico() {
         <button class="res-btn" onclick="deleteWorkoutLog('${w.id}')">❌</button>
       </div>
       <p class="big" style="font-size:18px;margin:6px 0">${esc(w.week)} · ${esc(dayLabel)}</p>
-      <p class="mut">${esc(w.title || '')}${tot ? ' · ' + doneN + '/' + tot + ' esercizi' : ''}</p>
+      <p class="mut">${esc(w.title || '')}${w.draft ? ' · Bozza in corso' : (tot ? ' · ' + doneN + '/' + tot + ' esercizi' : '')}</p>
       <div class="hist-ex-list">${blocks}</div>
     </div>`;
   }
@@ -5364,7 +5632,6 @@ function render() {
 }
 
 /* ===== Session data: one resolver for UI, calculations and history ===== */
-S.preferences = Object.assign({ restBar: true, restStop: true, restSound: true, restNotification: true, forgottenRest: true, reminderSeconds: 120, summary: true }, S.preferences || {});
 let _pendingRestOwner = null;
 let _systemRestLaunch = null;
 function isPastEntry() { return !!S.pianoSession || !!(S.today && S.today.fromPiano); }
@@ -5678,7 +5945,7 @@ function enhanceTrainingUI() {
   if (S.cycleCompleted && S.cycleCompleted.progId === exCurProgId() && S.view === 'oggi' && !activeSessionKey()) {
     const el = document.createElement('div'); el.className = 'exercise-start-banner'; el.textContent = '✓ Programma concluso'; document.getElementById('app').prepend(el);
   }
-  document.querySelectorAll('.history-gallery').forEach(g => renderNoteImages(g.dataset.noteKey,g,true));
+  document.querySelectorAll('.history-gallery').forEach(g => renderNoteImages('',g,true,g.dataset.workoutId,Number(g.dataset.exerciseIndex)));
   document.querySelectorAll('.next-load-section').forEach(section => { const status=document.createElement('small'); status.className='next-load-status'; status.textContent='Le modifiche vengono salvate automaticamente'; section.appendChild(status); });
   checkForgottenRest();
   updateViewport();
@@ -5754,7 +6021,7 @@ function exportHevyCsv() {
   downloadData(csv,'text/csv;charset=utf-8','hevy-strong-'+dstr()+'.csv');
 }
 
-/* ===== Images: IndexedDB, compressed photos and complete backup ===== */
+/* ===== Legacy IndexedDB media and compressed photos ===== */
 let _mediaDBPromise;
 function mediaDB() {
   if (_mediaDBPromise) return _mediaDBPromise;
@@ -5790,30 +6057,44 @@ async function compressNoteImage(file) {
 async function uploadNoteImages(key,input) {
   const files=[...input.files]; input.disabled=true;
   try {
+    let target=workoutExerciseByNoteKey(key);
+    if (!target) {
+      const [progId,week,day]=String(key).split('|');
+      if (progId===exCurProgId()) saveWorkoutDraftForCurrentSession(week,day);
+      target=workoutExerciseByNoteKey(key);
+    }
+    if (!target) throw new Error('Sessione non trovata nello storico');
     for (const file of files) {
-      const data=await compressNoteImage(file), id='img_'+Date.now().toString(36)+Math.random().toString(36).slice(2);
-      await mediaPut({id,data,name:file.name,createdAt:Date.now()});
-      S.noteImages=S.noteImages || {}; (S.noteImages[key]=S.noteImages[key] || []).push({id,name:file.name}); save();
+      const data=await compressNoteImage(file);
+      target.exercise.photos=target.exercise.photos || [];
+      target.exercise.photos.push({data,name:file.name,createdAt:Date.now()});
+      await save();
     }
     render();
   } catch(e) { alert('Foto non salvata: '+e.message); }
   finally { input.disabled=false; input.value=''; }
 }
-async function renderNoteImages(key,gallery,readonly) {
+async function renderNoteImages(key,gallery,readonly,workoutId,exerciseIndex) {
   const generation = gallery._noteGeneration = (gallery._noteGeneration || 0) + 1;
   gallery.replaceChildren();
-  const images=(S.noteImages && S.noteImages[key]) || [];
+  const target=workoutId ? workoutExerciseById(workoutId,exerciseIndex) : workoutExerciseByNoteKey(key);
+  const exercise=target && target.exercise;
+  const images=(exercise && Array.isArray(exercise.photos) && exercise.photos.length)
+    ? exercise.photos
+    : ((S.noteImages && S.noteImages[key]) || []);
   for (const ref of images) {
     try {
-      const rec=await mediaGet(ref.id); if (!gallery.isConnected || gallery._noteGeneration !== generation) return;
+      const rec=ref.data ? ref : (ref.id ? await mediaGet(ref.id) : null);
+      if (!gallery.isConnected || gallery._noteGeneration !== generation) return;
       const figure=document.createElement('figure');
       if (rec) { const button=document.createElement('button'); button.type='button'; button.className='note-photo-open'; button.setAttribute('aria-label','Apri foto: ' + (ref.name || 'Foto esercizio')); button.onclick=ev => { ev.preventDefault(); ev.stopPropagation(); openNotePhoto(rec.data,ref.name); }; const img=document.createElement('img'); img.src=rec.data; img.alt=ref.name || 'Foto esercizio'; img.loading='lazy'; button.appendChild(img); figure.appendChild(button); }
       else { const p=document.createElement('span'); p.textContent='Foto non disponibile'; figure.appendChild(p); }
       if (!readonly) { const btn=document.createElement('button'); btn.type='button'; btn.textContent='Elimina foto'; btn.onclick=async () => {
         if (!confirm('Eliminare questa foto dalle note?')) return;
-        S.noteImages[key]=S.noteImages[key].filter(r=>r.id!==ref.id); save();
-        // Keep shared references intact when archived sessions still use the image.
-        if (!Object.values(S.noteImages).some(refs=>refs.some(r=>r.id===ref.id))) await mediaDelete(ref.id);
+        if (exercise && exercise.photos) exercise.photos=exercise.photos.filter(r=>r!==ref);
+        if (S.noteImages && S.noteImages[key]) S.noteImages[key]=S.noteImages[key].filter(r=>r!==ref);
+        save();
+        if (ref.id && !Object.values(S.noteImages || {}).some(refs=>refs.some(r=>r.id===ref.id))) await mediaDelete(ref.id);
         figure.remove();
       }; figure.appendChild(btn); }
       gallery.appendChild(figure);
@@ -5859,8 +6140,7 @@ function editHistoryNote(workoutId,index) {
   const note=prompt('Note per '+e.name,e.note || ''); if(note===null)return;
   e.note=note;
   exEntriesFor(e.name).filter(en=>exSameSession(en,{progId:w.progId,week:w.week,day:w.day,date:w.date})).forEach(en=>en.note=note);
-  if(e.noteImageKey) S.exNotes[e.noteImageKey]=note;
-  else if(w.progId===exCurProgId()) { const list=dayExercises((S.prog.weeks || []).find(x=>x.label===w.week),w.day) || []; const i=list.findIndex(x=>x.name===e.name); if(i>=0)S.exNotes[getExNoteKey(w.week,w.day,i)]=note; }
+  if(e.noteImageKey) delete S.exNotes[e.noteImageKey];
   save(); render();
 }
 
@@ -5870,7 +6150,7 @@ function archivedDraftsHtml() {
   return '<details class="card"><summary>Dati conservati dagli aggiornamenti scheda ('+rows.length+')</summary><p class="mut">Le prescrizioni cambiate hanno nuove serie. Qui restano i valori inseriti prima dell’aggiornamento.</p>'+rows.slice().reverse().map(a=>'<div class="archived-draft"><b>'+esc(a.exercise)+'</b><p>'+esc(a.week)+' · Giorno '+esc(a.day)+'</p><p class="mut">'+esc(a.prescription || '')+'</p><p>'+esc(exFmtSets(a.row.sets || []))+'</p></div>').join('')+'</details>';
 }
 // Avvio: notifica (?prompt=1) o prima apertura del giorno
-(function bootPrompt() {
+function bootPrompt() {
   try {
     const q = new URLSearchParams(location.search);
     const fromNotif = q.get('prompt') === '1' || q.get('from') === 'notif';
@@ -5882,12 +6162,41 @@ function archivedDraftsHtml() {
   } catch (e) { }
   // delay leggero così il DOM è pronto
   setTimeout(() => openDayModal(false), 120);
-})();
+}
 
-rebuildPianoFromStorico();
-try { migrateToV2(); } catch (e) { console.error(e); }
-try { pgInit(); } catch (e) { console.error(e); }
-render();
+function ensureActiveWorkoutDraft() {
+  const t = S.today;
+  if (!S.prog || !t || t.type !== 'train' || t.finished || t.fromPiano || t.day == null || t.day === 'comp') return;
+  const exists = (S.workoutLog || []).some(w => w.draft && w.progId === S.prog.id &&
+    String(w.week) === String(t.week) && String(w.day) === String(t.day) && w.date === (t.date || dstr()));
+  if (!exists) logFinishedWorkout(t.week, t.day, null, t.date || dstr(), true);
+}
+
+async function initializeApp() {
+  try {
+    const stored = await readStateFromDB();
+    if (stored) S = stored;
+  } catch (e) {
+    console.error('Lettura archivio IndexedDB non riuscita; uso il backup locale.', e);
+  }
+  normalizeState();
+  ensureActiveWorkoutDraft();
+  try { migrateToV2(); } catch (e) { console.error(e); }
+  try {
+    const migrated = JSON.parse(JSON.stringify(S));
+    await migrateLegacyHistoryData(migrated);
+    S = migrated;
+  } catch (e) {
+    console.error('Migrazione dei media nello storico non riuscita.', e);
+    alert('Alcune foto storiche non sono state migrate: i dati originali sono stati conservati. Esporta un backup e verifica lo spazio del browser.');
+  }
+  rebuildPianoFromStorico();
+  try { pgInit(); } catch (e) { console.error(e); }
+  bootPrompt();
+  render();
+  await save();
+}
+initializeApp();
 // Espone funzioni usate dagli onclick inline (iOS / strict)
 window.startRest = startRest;
 window.resumeRestTimerIfNeeded = resumeRestTimerIfNeeded;
