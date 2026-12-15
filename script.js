@@ -4212,6 +4212,10 @@ function storico() {
   const tools = `<div class="card hist-tools">
     <p class="big" style="font-size:16px;margin:0 0 8px">Esporta / Importa</p>
     <p class="mut" style="margin-bottom:10px">CSV con serie, note, link, foto e carico previsto. Le foto sono incorporate e possono rendere il file grande. L'import deve corrispondere a una scheda presente in app.</p>
+    <button type="button" class="pri" onclick="exportBackupJson()">⬇️ Scarica backup completo (.json)</button>
+    <label class="btn" style="margin-top:8px;cursor:pointer">⬆️ Importa backup completo (.json)
+      <input type="file" accept=".json,application/json" style="display:none" onchange="importBackupJson(this)">
+    </label>
     <button type="button" class="pri" onclick="exportWorkoutCsv()">⬇️ Esporta storico CSV</button>
     <button type="button" onclick="exportHevyCsv()">⬇️ CSV per Hevy (formato Strong)</button>
     <p class="mut">In Hevy: Import Strong CSV, unità kg. I file convertiti non sono ufficialmente supportati da Hevy.</p>
