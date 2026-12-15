@@ -3194,10 +3194,27 @@ function parseProgramRows(tables) {
   if (!weeks.length) throw new Error('Non trovo una tabella con almeno due colonne SETT 1.1, SETT 1.2 e righe GIORNO 1.');
   return sortProgramWeeks(weeks);
 }
+function expandHorizontalMergedCells(rows, merges) {
+  for (const merge of merges || []) {
+    const { s, e } = merge || {};
+    if (!s || !e || s.r !== e.r || s.c < 1 || e.c <= s.c) continue;
+    const row = rows[s.r];
+    const value = row && row[s.c];
+    if (value == null || String(value).trim() === '') continue;
+    for (let col = s.c + 1; col <= e.c; col++) {
+      if (row[col] == null || String(row[col]).trim() === '') row[col] = value;
+    }
+  }
+  return rows;
+}
 async function parseExcel(file) {
   if (typeof XLSX === 'undefined') throw new Error('Lettore Excel non disponibile. Controlla la connessione e ricarica la pagina.');
   const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-  const tables = workbook.SheetNames.map(name => XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: false, defval: '' }));
+  const tables = workbook.SheetNames.map(name => {
+    const sheet = workbook.Sheets[name];
+    const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: '' });
+    return expandHorizontalMergedCells(rows, sheet['!merges']);
+  });
   return parseProgramRows(tables);
 }
 async function parsePdf(file) {
